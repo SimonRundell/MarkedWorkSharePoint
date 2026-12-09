@@ -1,0 +1,19 @@
+# Build output
+bin/
+obj/
+
+# Visual Studio
+.vs/
+*.csproj.user
+*.user
+
+# Runtime config, logs and downloaded submissions (contain tenant/account/student-specific state,
+# never shared)
+.config.json
+log/
+*.log
+.manifest.json
+
+# OS cruft
+Thumbs.db
+desktop.ini
