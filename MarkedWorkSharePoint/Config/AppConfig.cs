@@ -11,7 +11,15 @@ public class AppConfig
     public const string RootFolderSuffix = "Student Work/Submitted Files";
 
     public string TenantRootUrl { get; set; } = "https://adexecollacuk.sharepoint.com";
-    public List<string> ClassNames { get; set; } = new() { "U2FTUCO06A", "U2FTUCO06B" };
+
+    /// <summary>Code + full course title per class site - see ClassEntry. SelectedClassName below is
+    /// always a Code from this list, never a Title (the Code is what's actually used in the URL).</summary>
+    public List<ClassEntry> Classes { get; set; } = new()
+    {
+        new ClassEntry { Code = "U2FTUCO06A" },
+        new ClassEntry { Code = "U2FTUCO06B" }
+    };
+
     public string SelectedClassName { get; set; } = "U2FTUCO06A";
     public int BaseDelayMs { get; set; } = 200;
     public int JitterMs { get; set; } = 300;
@@ -51,7 +59,29 @@ public class AppConfig
         }
 
         var json = File.ReadAllText(ConfigPath);
-        return JsonSerializer.Deserialize<AppConfig>(json) ?? new AppConfig();
+        var config = JsonSerializer.Deserialize<AppConfig>(json) ?? new AppConfig();
+
+        // Migrate an older .config.json's code-only "ClassNames" list (no Title field existed yet) into
+        // Classes, so upgrading this app doesn't silently drop a teacher's already-configured class list.
+        if (config.Classes.Count == 0)
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("ClassNames", out var namesEl) && namesEl.ValueKind == JsonValueKind.Array)
+            {
+                config.Classes = namesEl.EnumerateArray()
+                    .Select(e => e.GetString())
+                    .Where(s => !string.IsNullOrWhiteSpace(s))
+                    .Select(s => new ClassEntry { Code = s! })
+                    .ToList();
+            }
+        }
+
+        if (config.Classes.Count == 0)
+        {
+            config.Classes = new() { new ClassEntry { Code = "U2FTUCO06A" }, new ClassEntry { Code = "U2FTUCO06B" } };
+        }
+
+        return config;
     }
 
     public void Save()

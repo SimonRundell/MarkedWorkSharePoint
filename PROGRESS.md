@@ -23,6 +23,114 @@ engine, manifest, and grid UI described there. The user has since run it for rea
 `Submitted Files` tree was confirmed to have the same `Student -> Assignment -> Files` shape as
 `Working Files` did in the original project (SPEC.md §14 Q1 - now resolved, no code change needed).
 
+### 2026-12-09: grid/download granularity changed from per-file to per-folder
+
+After using the per-file grid for real, the row-per-file design (SPEC.md §4.2-§4.4) turned out to be the
+wrong shape: a submission is an assignment *folder*, not any single file inside it, so selecting and
+downloading needed to act on the whole folder, not one ticked file at a time. Changed, confirmed by a
+clean `dotnet build`:
+
+- **`SubmittedFileRecord` replaced by `SubmittedFolderRecord` + `SubmittedFileEntry`**
+  (`Models/SubmittedFolderRecord.cs`, `Models/SubmittedFileEntry.cs`, `Models/DownloadState.cs`). One grid
+  row is now one assignment folder, holding a `List<SubmittedFileEntry>` for every file inside it.
+  `LastModifiedUtc`/`SizeBytes` are aggregates (latest/`Sum`) over that list; `Status` is the worst case
+  across the folder's files, in order: `DownloadFailed` > `ChangedSinceDownload` > all-`Downloaded` >
+  all-`NotDownloaded` > else `PartiallyDownloaded` (new enum value). `IsPlaceholder` now also fires per
+  empty assignment folder, not just when a student has none at all.
+- **`SharePointClient.CrawlAsync`** emits one `SubmittedFolderRecord` per assignment folder instead of one
+  record per file; `GetStudentTreeAsync`'s tuple now also carries the assignment folder's own
+  `ServerRelativeUrl` (needed as the folder's manifest key).
+- **`ManifestStore`** now tracks two things at different granularity: per-file entries (`UpsertFile`/
+  `FindFile`, keyed by the file's own `ServerRelativeUrl`) for resubmission detection and skip-unchanged,
+  and per-folder `Marked` flags (`SetFolderMarked`, keyed by the assignment folder's `ServerRelativeUrl`,
+  new `ManifestFolderMark` model) since marking now acts on the whole submission. The on-disk
+  `.manifest.json` shape changed (`{Files:[...], Folders:[...]}` instead of a bare list) - an old-format
+  manifest fails to parse and is treated as empty (falls back to "not downloaded", same as a corrupt
+  file always did), not worth a migration given the manifest was "never exercised for real" per the open
+  items below.
+- **`DownloadQueue.RunAsync`** takes the selected `SubmittedFolderRecord`s, flattens to one job per
+  underlying file (so throttling/skip-unchanged/manifest tracking still happen per file - a folder with
+  nine unchanged files and one resubmission only re-fetches the one that changed), and calls
+  `folder.NotifyFilesChanged()` after each file so the row's aggregate `Status` column updates live.
+- **`MainForm`**: grid columns are now Selected / Student / Assignment / **Files** (count, e.g. "3
+  files") / Modified / Size / Status / Marked - the old `File name` column is gone, since a row is no
+  longer one file. Double-click now opens the folder's local download destination in Explorer (there's no
+  longer a single "the" file to open). Free-text filter still matches filenames inside a folder, just not
+  via a visible column.
+- `SPEC.md` §4.2-§4.4 still describe the original per-file design - not rewritten (kept as the original
+  brief per its own convention) but flagged with a dated note pointing here.
+
+### 2026-12-10: discovered an extra folder level - "Version N" resubmission subfolders
+
+Running the per-folder grid against a real site, every assignment folder showed up empty ("(no files
+found)") even for students who'd clearly submitted. The user checked SharePoint directly
+(`Student Work > Submitted files > {Student} > {Assignment}`) and found the assignment folder itself
+holds no files - instead it contains one subfolder per turn-in, named `Version 1`, `Version 2`, `Version
+3`, each holding that turn-in's actual file(s). This is Teams Assignments' resubmission behaviour: a
+resubmission creates a new `Version N` folder rather than replacing the file in place. SPEC.md §14 Q1's
+"confirmed, no code change needed" was therefore only true for assignments nobody had resubmitted yet -
+the shape genuinely varies per assignment.
+
+Fixed in `Services/SharePointClient.cs`:
+
+- `GetStudentTreeAsync`'s query now expands one level deeper (`Folders/Folders,Folders/Folders/Files`),
+  so each assignment folder's own subfolders (if any) come back in the same single per-student request -
+  no extra round-trips, same throttle discipline.
+- New `ResolveCurrentVersionFiles(AssignmentFolderDto)`: files directly in the assignment folder win
+  outright (no resubmission yet); otherwise, among `Version N` subfolders, the highest-numbered one is
+  used (confirmed with the user: **latest version only**, not full resubmission history) - the others
+  are not shown or downloaded. If a subfolder's name doesn't parse as `Version N` (confirmed with the
+  user this should be handled rather than assumed away), it falls back to whichever subfolder holds the
+  single most recently modified file, and logs that it had to guess.
+- `AssignmentFolderDto` now has its own nested `Folders` list (reused recursively for the version-folder
+  shape, since it's the same Name/ServerRelativeUrl/Files/Folders structure).
+
+**Known limitation, not fixed (flagging rather than solving - out of scope for this round):** the
+manifest's "Changed since download" detection (§4.7) compares a file's `Length`/`TimeLastModified` at the
+same `ServerRelativeUrl` against what was recorded at download time. A resubmission through the
+Version-N mechanism is a brand new path (`.../Unit 1 Worksheet/Version 2/essay.docx` vs
+`.../Version 1/essay.docx`), never seen before - so it correctly shows as `Not downloaded` (prompting a
+re-fetch, which is the practically important part) rather than the more informative `Changed since
+download`/resubmission label. Revisit if that distinction turns out to matter day-to-day.
+
+**Not yet verified**: whether SharePoint's classic REST actually returns correct data for a two-level-deep
+nested `$expand` (`Folders/Folders/Files`) the same way the one-level version was confirmed to - this is
+new, untested against a real site. If it doesn't work (e.g. truncated/empty nested data), the fallback
+behaviour is simply "looks like still no files", same as before this fix, so it should fail safe rather
+than silently wrong - but needs a real rescan to confirm the Version N files actually show up now.
+
+### 2026-12-10: sortable grid columns
+
+The results grid is bound to a `BindingList<SubmittedFolderRecord>`, which doesn't support the
+`DataGridView`'s own automatic column sort (clicking a header would throw). Added manual sorting instead:
+every sortable column's `SortMode` is `Programmatic`; `MainForm.Grid_ColumnHeaderMouseClick` tracks
+`_sortColumn`/`_sortAscending` (click again on the same column to reverse) and sets the header's sort
+glyph, then `ApplyFilter` re-runs through a new `OrderRecords` helper before rebinding. Sorting is by the
+record's real underlying value, not its display string - Size sorts by `SizeBytes`, Status by severity
+order (`DownloadFailed` worst), not the text shown in the cell - with a Student-then-Assignment tie-break
+so equal values still land in a stable, readable order. The `Selected` checkbox column is `NotSortable`
+(sorting by a transient per-session tick doesn't mean anything).
+
+### 2026-12-10: added a course Title alongside each class Code in Settings
+
+Course codes for different courses can look near-identical (e.g. `U2FTUCO06A` vs `U2FTUCO06B`), so the
+Settings class list now stores a full course title per code, not just the code:
+
+- New `Config/ClassEntry.cs` (`Code` + `Title`, `ToString()` => `"{Code} - {Title}"` for the dropdown).
+  `AppConfig.ClassNames` (bare `List<string>`) replaced by `AppConfig.Classes` (`List<ClassEntry>`).
+  `SelectedClassName` is unchanged - still just the Code, since that's what's actually used to build the
+  SharePoint URL (`BaseSiteUrl`/`RootFolderServerRelativeUrl`).
+- `AppConfig.Load()` migrates an older `.config.json`'s bare `ClassNames` array into `Classes` (Title
+  blank) the first time it's loaded, so upgrading doesn't silently drop an already-configured class list.
+- `SettingsForm`: the "Add class" row is now two rows (course code, course title) sharing one Add
+  button (`RowSpan`) - the button stays disabled until both are filled in, so a code can't be added
+  without a title (the whole point - an untitled entry is exactly as hard to tell apart as before).
+  Widened the dialog (640->1040) and the dropdown now sizes itself (`TextRenderer.MeasureText`) to the
+  longest "Code - Title" entry rather than a guessed fixed width, so a long title isn't cut off either in
+  the closed box or the open dropdown list.
+- Republished as the standalone exe (`dotnet publish -p:PublishProfile=FolderProfile`) - the
+  `bin\Release\net8.0-windows\publish\win-x64\MarkedWorkSharePoint.exe` on disk includes this change.
+
 ### What's implemented
 
 - **Config** (`Config/AppConfig.cs`): multi-class list, tenant root, throttle delay/jitter/retries, date
@@ -112,17 +220,23 @@ export. None of these are started.
 - `MarkedWorkSharePoint/SettingsForm.cs` - modal settings dialog (class list, throttle delay/jitter, date
   format, download destination, skip-unchanged toggle).
 - `MarkedWorkSharePoint/AboutForm.cs` - modal About dialog.
-- `MarkedWorkSharePoint/Services/SharePointClient.cs` - throttled REST crawler (per-file results) +
-  streaming file downloader.
+- `MarkedWorkSharePoint/Services/SharePointClient.cs` - throttled REST crawler (one result per assignment
+  folder, each carrying every file inside it) + streaming file downloader.
 - `MarkedWorkSharePoint/Services/DownloadQueue.cs` - serial, cancellable, resilient download
-  orchestration over a selected set of records.
-- `MarkedWorkSharePoint/Services/ManifestStore.cs` - per-class local JSON manifest (download
-  state/marked flags), never synced to SharePoint.
+  orchestration, flattening a selected set of folder-records down to one job per underlying file.
+- `MarkedWorkSharePoint/Services/ManifestStore.cs` - per-class local JSON manifest: per-file download
+  state (resubmission detection) plus per-folder marked flags, never synced to SharePoint.
 - `MarkedWorkSharePoint/Services/FileLogger.cs` - one timestamped log file per run under `log/`.
 - `MarkedWorkSharePoint/Services/EmbeddedAssets.cs` - loads icon/logo from embedded assembly resources.
-- `MarkedWorkSharePoint/Config/AppConfig.cs` - settings model + `.config.json` loader/saver.
-- `MarkedWorkSharePoint/Models/SubmittedFileRecord.cs` - one grid row (file or "no files found"
-  placeholder), with `INotifyPropertyChanged` so checkbox/status edits refresh the bound grid live.
-- `MarkedWorkSharePoint/Models/ManifestEntry.cs` - one persisted manifest record.
+- `MarkedWorkSharePoint/Config/AppConfig.cs` - settings model + `.config.json` loader/saver (with
+  migration from an older code-only class list - see the 2026-12-10 Course Title entry above).
+- `MarkedWorkSharePoint/Config/ClassEntry.cs` - one class site's course code + title, for the Settings
+  class list/dropdown.
+- `MarkedWorkSharePoint/Models/SubmittedFolderRecord.cs` - one grid row: one assignment folder and every
+  file inside it, with `INotifyPropertyChanged` so checkbox/status edits refresh the bound grid live.
+- `MarkedWorkSharePoint/Models/SubmittedFileEntry.cs` - one actual file inside a `SubmittedFolderRecord`.
+- `MarkedWorkSharePoint/Models/DownloadState.cs` - the per-file/aggregate-per-folder download status enum.
+- `MarkedWorkSharePoint/Models/ManifestEntry.cs` - one persisted per-file download record, plus
+  `ManifestFolderMark` for the per-folder marked flag.
 - `MarkedWorkSharePoint/Properties/PublishProfiles/FolderProfile.pubxml` - self-contained single-file
   `win-x64` publish profile.

@@ -15,6 +15,12 @@ say explicitly what to keep, what to change, and what to drop.
 > question in §14.1 below about whether `Submitted Files` shares `Working Files`' folder structure is
 > resolved: it does, confirmed on a real site, no code change was needed. This document is kept as the
 > original design brief, not updated to track implementation status - treat `PROGRESS.md` as current.
+>
+> **2026-12-09 revision**: §4.2-§4.4 below describe a one-row-per-**file** grid, which is what was first
+> built. That's since been changed to one row per **assignment folder** (every file inside it downloaded
+> together, no `File name` column) - the reasoning actually turned out to match the original
+> SharePointScraper's complaint about collapsing to "latest file only": a teacher marks a *submission*,
+> not an individual file within it. See `PROGRESS.md` for the current model/grid/manifest shape.
 
 ## 1. Purpose
 

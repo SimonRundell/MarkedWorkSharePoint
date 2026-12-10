@@ -45,16 +45,16 @@ public class SharePointClient
 
     /// <summary>
     /// Recursively walks Submitted Files -> Student -> Assignment -> Files, producing ONE RECORD PER
-    /// FILE (unlike the original SharePointScraper, which collapsed to each student's single latest
-    /// file - marking needs every submitted file, not just the newest one). A student whose folder has
-    /// no files at all still gets a single IsPlaceholder record, so missing submissions are visible
-    /// rather than silently absent from the grid. <paramref name="onProgress"/>, if given, is called
-    /// once with (0, totalStudents) as soon as the real student count is known, then once more per
-    /// student as their tree comes in.
+    /// ASSIGNMENT FOLDER, each carrying every file found inside it (a submission can be more than one
+    /// file - marking needs every one of them, not just the newest). A student with no assignment
+    /// folders at all, or an assignment folder that's empty, gets an IsPlaceholder record instead, so a
+    /// missing submission is visible rather than silently absent from the grid. <paramref name="onProgress"/>,
+    /// if given, is called once with (0, totalStudents) as soon as the real student count is known, then
+    /// once more per student as their tree comes in.
     /// </summary>
-    public async Task<List<SubmittedFileRecord>> CrawlAsync(string baseSiteUrl, string rootFolderServerRelativeUrl, CancellationToken ct, Action<int, int>? onProgress = null)
+    public async Task<List<SubmittedFolderRecord>> CrawlAsync(string baseSiteUrl, string rootFolderServerRelativeUrl, CancellationToken ct, Action<int, int>? onProgress = null)
     {
-        var results = new List<SubmittedFileRecord>();
+        var results = new List<SubmittedFolderRecord>();
 
         var studentFolders = await GetFoldersAsync(baseSiteUrl, rootFolderServerRelativeUrl, ct);
 
@@ -73,33 +73,40 @@ public class SharePointClient
             ct.ThrowIfCancellationRequested();
             var assignments = await GetStudentTreeAsync(baseSiteUrl, student.ServerRelativeUrl, ct);
 
-            var fileCount = 0;
-            foreach (var (assignmentName, files) in assignments)
+            if (assignments.Count == 0)
             {
-                foreach (var file in files)
-                {
-                    fileCount++;
-                    results.Add(new SubmittedFileRecord
-                    {
-                        Student = student.Name,
-                        Assignment = assignmentName,
-                        FileName = file.Name,
-                        ServerRelativeUrl = file.ServerRelativeUrl,
-                        LastModifiedUtc = file.TimeLastModified,
-                        SizeBytes = long.TryParse(file.Length, out var len) ? len : 0
-                    });
-                }
-            }
-
-            if (fileCount == 0)
-            {
-                results.Add(new SubmittedFileRecord
+                results.Add(new SubmittedFolderRecord
                 {
                     Student = student.Name,
                     Assignment = "",
-                    FileName = "(no files found)",
                     IsPlaceholder = true
                 });
+            }
+            else
+            {
+                foreach (var (assignmentName, assignmentServerRelativeUrl, files) in assignments)
+                {
+                    var record = new SubmittedFolderRecord
+                    {
+                        Student = student.Name,
+                        Assignment = assignmentName,
+                        ServerRelativeUrl = assignmentServerRelativeUrl,
+                        IsPlaceholder = files.Count == 0
+                    };
+
+                    foreach (var file in files)
+                    {
+                        record.Files.Add(new SubmittedFileEntry
+                        {
+                            FileName = file.Name,
+                            ServerRelativeUrl = file.ServerRelativeUrl,
+                            LastModifiedUtc = file.TimeLastModified,
+                            SizeBytes = long.TryParse(file.Length, out var len) ? len : 0
+                        });
+                    }
+
+                    results.Add(record);
+                }
             }
 
             onProgress?.Invoke(i + 1, studentFolders.Count);
@@ -193,12 +200,17 @@ public class SharePointClient
     /// instead of one /Folders call plus one /Files call per assignment folder (~1+N requests per
     /// student down to 1). Same empty-result-retries-once safety net as the plain folder listing,
     /// since the underlying flakiness (front-end node hasn't resolved claims yet) is the same.
+    /// Expands one level deeper than the assignment folder too: Teams Assignments resubmission
+    /// creates a "Version N" subfolder per turn-in rather than replacing the file in place, so an
+    /// assignment folder can hold its files directly (no resubmission yet) or only inside Version N
+    /// subfolders (one or more resubmissions) - see ResolveCurrentVersionFiles for which one wins.
     /// </summary>
-    private async Task<List<(string AssignmentName, List<FileDto> Files)>> GetStudentTreeAsync(string baseSiteUrl, string serverRelativeUrl, CancellationToken ct)
+    private async Task<List<(string AssignmentName, string ServerRelativeUrl, List<FileDto> Files)>> GetStudentTreeAsync(string baseSiteUrl, string serverRelativeUrl, CancellationToken ct)
     {
         var url = $"{baseSiteUrl}/_api/web/GetFolderByServerRelativeUrl('{Uri.EscapeDataString(serverRelativeUrl)}')" +
-                  "?$expand=Folders,Folders/Files" +
-                  "&$select=Folders/Name,Folders/ServerRelativeUrl,Folders/Files/Name,Folders/Files/ServerRelativeUrl,Folders/Files/TimeLastModified,Folders/Files/Length";
+                  "?$expand=Folders,Folders/Files,Folders/Folders,Folders/Folders/Files" +
+                  "&$select=Folders/Name,Folders/ServerRelativeUrl,Folders/Files/Name,Folders/Files/ServerRelativeUrl,Folders/Files/TimeLastModified,Folders/Files/Length," +
+                  "Folders/Folders/Name,Folders/Folders/ServerRelativeUrl,Folders/Folders/Files/Name,Folders/Folders/Files/ServerRelativeUrl,Folders/Folders/Files/TimeLastModified,Folders/Folders/Files/Length";
 
         var json = await GetWithThrottleAsync(url, ct);
         var doc = JsonSerializer.Deserialize<StudentTreeDto>(json) ?? new StudentTreeDto();
@@ -213,7 +225,42 @@ public class SharePointClient
             assignments = doc.Folders.Where(f => f.Name != "Forms" && !f.Name.StartsWith('_')).ToList();
         }
 
-        return assignments.Select(a => (a.Name, a.Files)).ToList();
+        return assignments.Select(a => (a.Name, a.ServerRelativeUrl, ResolveCurrentVersionFiles(a))).ToList();
+    }
+
+    /// <summary>
+    /// Decides which files an assignment folder's row should show/download. Files sitting directly in
+    /// the assignment folder (no resubmission yet) win outright. Otherwise, among its "Version N"
+    /// subfolders (Teams Assignments creates a new one per turn-in instead of replacing the file in
+    /// place), the highest version number is the student's current submission - older versions are
+    /// resubmission history, not shown. If no subfolder name parses as "Version N" (an unexpected shape -
+    /// log it rather than guess silently), fall back to whichever subfolder holds the single most
+    /// recently modified file, as the closest available proxy for "the current one".
+    /// </summary>
+    private List<FileDto> ResolveCurrentVersionFiles(AssignmentFolderDto assignment)
+    {
+        if (assignment.Files.Count > 0) return assignment.Files;
+        if (assignment.Folders.Count == 0) return new List<FileDto>();
+
+        var versioned = assignment.Folders
+            .Select(f => (Folder: f, Version: ParseVersionNumber(f.Name)))
+            .Where(x => x.Version.HasValue)
+            .ToList();
+
+        if (versioned.Count > 0)
+            return versioned.OrderByDescending(x => x.Version!.Value).First().Folder.Files;
+
+        _log($"  -> '{assignment.ServerRelativeUrl}' has subfolders but none match the 'Version N' naming " +
+             "pattern - falling back to the subfolder with the most recently modified file.");
+        return assignment.Folders
+            .OrderByDescending(f => f.Files.Count > 0 ? f.Files.Max(file => file.TimeLastModified) : DateTime.MinValue)
+            .First().Files;
+    }
+
+    private static int? ParseVersionNumber(string folderName)
+    {
+        var match = System.Text.RegularExpressions.Regex.Match(folderName, @"version\s*(\d+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return match.Success ? int.Parse(match.Groups[1].Value) : null;
     }
 
     /// <summary>
@@ -307,6 +354,9 @@ public class SharePointClient
         public string Name { get; set; } = "";
         public string ServerRelativeUrl { get; set; } = "";
         public List<FileDto> Files { get; set; } = new();
+
+        /// <summary>Resubmission "Version N" subfolders, if any - see ResolveCurrentVersionFiles.</summary>
+        public List<AssignmentFolderDto> Folders { get; set; } = new();
     }
 
     private class FileDto

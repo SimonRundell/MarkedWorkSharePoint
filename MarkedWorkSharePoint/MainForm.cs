@@ -13,11 +13,14 @@ public class MainForm : Form
     private readonly AppConfig _config;
     private readonly FileLogger _fileLogger = new();
 
-    // The full set of records from the last scan. The grid is bound to a separate BindingList that
-    // holds a filtered VIEW of the same SubmittedFileRecord instances - filtering never copies records,
-    // so a checkbox ticked while a filter is active still reflects back onto _allRecords (same object).
-    private List<SubmittedFileRecord> _allRecords = new();
-    private readonly BindingList<SubmittedFileRecord> _visibleRecords = new();
+    // The full set of records from the last scan - one per assignment folder. The grid is bound to a
+    // separate BindingList that holds a filtered VIEW of the same SubmittedFolderRecord instances -
+    // filtering never copies records, so a checkbox ticked while a filter is active still reflects back
+    // onto _allRecords (same object).
+    private List<SubmittedFolderRecord> _allRecords = new();
+    private readonly BindingList<SubmittedFolderRecord> _visibleRecords = new();
+    private string _sortColumn = "Student";
+    private bool _sortAscending = true;
 
     private ManifestStore? _manifest;
     private SharePointClient? _client;
@@ -185,6 +188,7 @@ public class MainForm : Form
         _grid.CellValueChanged += Grid_CellValueChanged;
         _grid.CellFormatting += Grid_CellFormatting;
         _grid.CellDoubleClick += Grid_CellDoubleClick;
+        _grid.ColumnHeaderMouseClick += Grid_ColumnHeaderMouseClick;
 
         // --- Row 2: action bar ---
         var actionBar = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, WrapContents = false, Padding = new Padding(8) };
@@ -230,17 +234,63 @@ public class MainForm : Form
         _grid.Columns.Add(new DataGridViewCheckBoxColumn
         {
             Name = "Selected",
-            DataPropertyName = nameof(SubmittedFileRecord.Selected),
+            DataPropertyName = nameof(SubmittedFolderRecord.Selected),
             HeaderText = "",
-            Width = 30
+            Width = 30,
+            SortMode = DataGridViewColumnSortMode.NotSortable
         });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Student", DataPropertyName = nameof(SubmittedFileRecord.Student), HeaderText = "Student", ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Assignment", DataPropertyName = nameof(SubmittedFileRecord.Assignment), HeaderText = "Assignment", ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "FileName", DataPropertyName = nameof(SubmittedFileRecord.FileName), HeaderText = "File name", ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "LastModifiedUtc", DataPropertyName = nameof(SubmittedFileRecord.LastModifiedUtc), HeaderText = "Modified", ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "SizeDisplay", DataPropertyName = nameof(SubmittedFileRecord.SizeDisplay), HeaderText = "Size", ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "StatusDisplay", DataPropertyName = nameof(SubmittedFileRecord.StatusDisplay), HeaderText = "Status", ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "Marked", DataPropertyName = nameof(SubmittedFileRecord.Marked), HeaderText = "Marked", Width = 55 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Student", DataPropertyName = nameof(SubmittedFolderRecord.Student), HeaderText = "Student", ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Assignment", DataPropertyName = nameof(SubmittedFolderRecord.AssignmentDisplay), HeaderText = "Assignment", ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "FileCountDisplay", DataPropertyName = nameof(SubmittedFolderRecord.FileCountDisplay), HeaderText = "Files", ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "LastModifiedUtc", DataPropertyName = nameof(SubmittedFolderRecord.LastModifiedUtc), HeaderText = "Modified", ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "SizeDisplay", DataPropertyName = nameof(SubmittedFolderRecord.SizeDisplay), HeaderText = "Size", ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "StatusDisplay", DataPropertyName = nameof(SubmittedFolderRecord.StatusDisplay), HeaderText = "Status", ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "Marked", DataPropertyName = nameof(SubmittedFolderRecord.Marked), HeaderText = "Marked", Width = 55 });
+
+        // BindingList<T> doesn't support the grid's own automatic sort (it would throw on header click),
+        // so every sortable column is Programmatic - Grid_ColumnHeaderMouseClick drives the actual
+        // re-ordering by re-running ApplyFilter with _sortColumn/_sortAscending.
+        foreach (DataGridViewColumn column in _grid.Columns)
+        {
+            if (column.SortMode != DataGridViewColumnSortMode.NotSortable)
+                column.SortMode = DataGridViewColumnSortMode.Programmatic;
+        }
+    }
+
+    private void Grid_ColumnHeaderMouseClick(object? sender, DataGridViewCellMouseEventArgs e)
+    {
+        var column = _grid.Columns[e.ColumnIndex];
+        if (column.SortMode == DataGridViewColumnSortMode.NotSortable) return;
+
+        if (_sortColumn == column.Name) _sortAscending = !_sortAscending;
+        else { _sortColumn = column.Name; _sortAscending = true; }
+
+        foreach (DataGridViewColumn col in _grid.Columns) col.HeaderCell.SortGlyphDirection = SortOrder.None;
+        column.HeaderCell.SortGlyphDirection = _sortAscending ? SortOrder.Ascending : SortOrder.Descending;
+
+        ApplyFilter();
+    }
+
+    /// <summary>Orders the (already filtered) set of records by whichever column was last clicked.
+    /// Everything but Student/Assignment sorts on the record's real underlying value, not its display
+    /// string (e.g. Size sorts by SizeBytes, not the "1.2 MB" text) - then ties break by Student then
+    /// Assignment so same-value rows still land in a stable, readable order.</summary>
+    private IEnumerable<SubmittedFolderRecord> OrderRecords(IEnumerable<SubmittedFolderRecord> source)
+    {
+        Func<SubmittedFolderRecord, IComparable> keySelector = _sortColumn switch
+        {
+            "Student" => r => r.Student,
+            "Assignment" => r => r.Assignment,
+            "FileCountDisplay" => r => r.Files.Count,
+            "LastModifiedUtc" => r => r.LastModifiedUtc ?? DateTime.MinValue,
+            "SizeDisplay" => r => r.SizeBytes,
+            "StatusDisplay" => r => (int)r.Status,
+            "Marked" => r => r.Marked,
+            _ => r => r.Student
+        };
+
+        var ordered = _sortAscending ? source.OrderBy(keySelector) : source.OrderByDescending(keySelector);
+        return _sortColumn == "Student" ? ordered : ordered.ThenBy(r => r.Student).ThenBy(r => r.Assignment);
     }
 
     /// <summary>Pulls the current cookie jar for the given URL from WebView2, fresh, every time it's called.</summary>
@@ -285,7 +335,7 @@ public class MainForm : Form
     {
         foreach (DataGridViewRow row in _grid.Rows)
         {
-            if (row.DataBoundItem is not SubmittedFileRecord record) continue;
+            if (row.DataBoundItem is not SubmittedFolderRecord record) continue;
 
             if (record.IsPlaceholder)
             {
@@ -302,6 +352,7 @@ public class MainForm : Form
                 DownloadState.ChangedSinceDownload => Color.DarkOrange,
                 DownloadState.DownloadFailed => Color.Firebrick,
                 DownloadState.Downloaded => Color.DarkGreen,
+                DownloadState.PartiallyDownloaded => Color.DarkGoldenrod,
                 _ => _grid.ForeColor
             };
         }
@@ -315,22 +366,23 @@ public class MainForm : Form
 
         if (column == "Marked")
         {
-            _manifest?.SetMarked(record.ServerRelativeUrl, record.Marked);
+            _manifest?.SetFolderMarked(record.ServerRelativeUrl, record.Marked);
             if (_chkOnlyUnmarked.Checked) ApplyFilter(); // a just-ticked row should drop out of the "Unmarked" filter
         }
 
         Grid_RowPrePaint();
     }
 
-    /// <summary>Double-clicking a downloaded row's row opens the local copy in its default desktop
-    /// app - the actual point of downloading, without needing a separate "Open" button per row.</summary>
+    /// <summary>Double-clicking a downloaded row opens that assignment folder's local download
+    /// destination in Explorer - a folder can hold several files, so there's no single "the" file to
+    /// open any more.</summary>
     private void Grid_CellDoubleClick(object? sender, DataGridViewCellEventArgs e)
     {
         if (e.RowIndex < 0 || e.RowIndex >= _visibleRecords.Count) return;
         var record = _visibleRecords[e.RowIndex];
-        if (record.IsPlaceholder || string.IsNullOrEmpty(record.LocalPath) || !File.Exists(record.LocalPath)) return;
+        if (record.IsPlaceholder || string.IsNullOrEmpty(record.LocalFolderPath) || !Directory.Exists(record.LocalFolderPath)) return;
 
-        Process.Start(new ProcessStartInfo(record.LocalPath) { UseShellExecute = true });
+        Process.Start(new ProcessStartInfo(record.LocalFolderPath) { UseShellExecute = true });
     }
 
     private void BtnGoToSite_Click(object? sender, EventArgs e)
@@ -407,16 +459,16 @@ public class MainForm : Form
             var results = await _client.CrawlAsync(_config.BaseSiteUrl, _config.RootFolderServerRelativeUrl, cts.Token, OnScanProgress);
 
             _manifest.Apply(results);
-            _allRecords = results.OrderBy(r => r.Student).ThenBy(r => r.Assignment).ThenBy(r => r.FileName).ToList();
+            _allRecords = results.OrderBy(r => r.Student).ThenBy(r => r.Assignment).ToList();
             ApplyFilter();
 
             var students = _allRecords.Select(r => r.Student).Distinct().Count();
-            var missing = _allRecords.Count(r => r.IsPlaceholder);
-            var files = _allRecords.Count(r => !r.IsPlaceholder);
-            var totalBytes = _allRecords.Where(r => !r.IsPlaceholder).Sum(r => r.SizeBytes);
+            var noSubmission = _allRecords.GroupBy(r => r.Student).Count(g => g.All(r => r.IsPlaceholder));
+            var folders = _allRecords.Count(r => !r.IsPlaceholder);
+            var files = _allRecords.Where(r => !r.IsPlaceholder).Sum(r => r.Files.Count);
 
-            Log($"Done. {files} files across {students} students ({missing} with no submission). " +
-                $"{_client.RequestCount} requests made.");
+            Log($"Done. {folders} assignment folders with files ({files} files) across {students} students " +
+                $"({noSubmission} with no submission at all). {_client.RequestCount} requests made.");
             _lblStatus.Text = "Loaded.";
         }
         catch (OperationCanceledException)
@@ -457,7 +509,7 @@ public class MainForm : Form
         var selected = _allRecords.Where(r => r.Selected && !r.IsPlaceholder).ToList();
         if (selected.Count == 0)
         {
-            MessageBox.Show(this, "Tick the files you want to download first.", "Nothing selected", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, "Tick the folders you want to download first.", "Nothing selected", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
@@ -528,20 +580,20 @@ public class MainForm : Form
     }
 
     /// <summary>Rebuilds the grid's bound list from _allRecords according to the free-text filter and
-    /// the quick-filter checkboxes. Never copies records - the same SubmittedFileRecord instances are
+    /// the quick-filter checkboxes. Never copies records - the same SubmittedFolderRecord instances are
     /// shown or hidden, so Selected/Marked state (and live download-status updates) survive a filter
     /// change untouched.</summary>
     private void ApplyFilter()
     {
         var text = _txtFilter.Text.Trim();
-        IEnumerable<SubmittedFileRecord> query = _allRecords;
+        IEnumerable<SubmittedFolderRecord> query = _allRecords;
 
         if (text.Length > 0)
         {
             query = query.Where(r =>
                 r.Student.Contains(text, StringComparison.OrdinalIgnoreCase) ||
                 r.Assignment.Contains(text, StringComparison.OrdinalIgnoreCase) ||
-                r.FileName.Contains(text, StringComparison.OrdinalIgnoreCase));
+                r.Files.Any(f => f.FileName.Contains(text, StringComparison.OrdinalIgnoreCase)));
         }
 
         if (_chkOnlyNotDownloaded.Checked)
@@ -555,7 +607,7 @@ public class MainForm : Form
 
         _visibleRecords.RaiseListChangedEvents = false;
         _visibleRecords.Clear();
-        foreach (var r in query) _visibleRecords.Add(r);
+        foreach (var r in OrderRecords(query)) _visibleRecords.Add(r);
         _visibleRecords.RaiseListChangedEvents = true;
         _visibleRecords.ResetBindings();
 
@@ -566,15 +618,18 @@ public class MainForm : Form
     private void UpdateSummary()
     {
         var students = _allRecords.Select(r => r.Student).Distinct().Count();
-        var missing = _allRecords.Where(r => r.IsPlaceholder).Select(r => r.Student).Distinct().Count();
-        var files = _allRecords.Count(r => !r.IsPlaceholder);
+        var noSubmission = _allRecords.GroupBy(r => r.Student).Count(g => g.All(r => r.IsPlaceholder));
+        var folders = _allRecords.Count(r => !r.IsPlaceholder);
+        var emptyFolders = _allRecords.Count(r => r.IsPlaceholder);
+        var files = _allRecords.Where(r => !r.IsPlaceholder).Sum(r => r.Files.Count);
         var totalBytes = _allRecords.Where(r => !r.IsPlaceholder).Sum(r => r.SizeBytes);
         var shown = _visibleRecords.Count(r => !r.IsPlaceholder);
 
         _lblSummary.Text = students == 0
             ? "No scan yet."
-            : $"{students} students, {missing} with no submission, {files} files, {FormatBytes(totalBytes)} total" +
-              (shown != files ? $"  -  showing {shown} (filtered)" : "");
+            : $"{students} students, {noSubmission} with no submission at all, {folders} assignment folders with files " +
+              $"({emptyFolders} empty), {files} files, {FormatBytes(totalBytes)} total" +
+              (shown != folders ? $"  -  showing {shown} (filtered)" : "");
     }
 
     private static string FormatBytes(long bytes)
